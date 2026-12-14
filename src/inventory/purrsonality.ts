@@ -956,6 +956,7 @@ const handlers = defineSalesPlatform<PurrAccountMeta>({
     let hasAnyCreatives = false;
     const overlayMap = new Map<string, { property_list?: { agent_url: string; list_id: string }; collection_list?: { agent_url: string; list_id: string } }>();
     const packageBudgets: Record<string, number> = {};
+    const packageBids: Record<string, number> = {};
     const resolvedProductConfigs: NonNullable<ReturnType<typeof mockUpstream.getProduct>>[] = [];
 
     for (const pkg of packages) {
@@ -1009,6 +1010,12 @@ const handlers = defineSalesPlatform<PurrAccountMeta>({
       totalBudget += pkg.budget;
       productIds.push(pkg.product_id);
       packageBudgets[pkg.product_id] = pkg.budget;
+      // Non-guaranteed buys carry the buyer's bid on create, not only on
+      // update. It was read for pricing and then dropped, so a later
+      // budget-only update_media_buy had no bid to preserve and
+      // affected_packages[*].bid_price came back missing.
+      const pkgBid = (pkg as { bid_price?: number }).bid_price;
+      if (typeof pkgBid === 'number') packageBids[pkg.product_id] = pkgBid;
       resolvedProductConfigs.push(product);
 
       const pkgAny = pkg as {
@@ -1073,6 +1080,7 @@ const handlers = defineSalesPlatform<PurrAccountMeta>({
       ...(rTop.end_time !== undefined && { flight_end: rTop.end_time }),
       client_request_id: req.idempotency_key,
       package_budgets: packageBudgets,
+      ...(Object.keys(packageBids).length > 0 && { package_bids: packageBids }),
       status: hasAnyCreatives ? 'confirmed' : 'pending_creatives',
       ...(buyerContext && Object.keys(buyerContext).length > 0 && { context: buyerContext }),
       ...(Object.keys(packageContexts).length > 0 && { package_contexts: packageContexts }),

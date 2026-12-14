@@ -395,6 +395,7 @@ export const mockUpstream = {
     flight_end?: string;
     client_request_id?: string;
     package_budgets?: Record<string, number>;
+    package_bids?: Record<string, number>;
     status?: MockOrder['status'];
     context?: { correlation_id?: string; buyer_ref?: string };
     package_contexts?: Record<string, { correlation_id?: string; buyer_ref?: string }>;
@@ -429,6 +430,11 @@ export const mockUpstream = {
       created_at: new Date().toISOString(),
       ...(args.client_request_id !== undefined && { client_request_id: args.client_request_id }),
       ...(args.package_budgets && { package_budgets: { ...args.package_budgets } }),
+      // A bid supplied on create_media_buy has to survive into the order, or a
+      // later budget-only update cannot echo the preserved bid back on
+      // affected_packages[*].bid_price (sales_non_guaranteed/adjust_bids,
+      // tightened in AdCP 3.1.32).
+      ...(args.package_bids && { package_bids: { ...args.package_bids } }),
       ...(args.context && Object.keys(args.context).length > 0 && { context: { ...args.context } }),
       ...(args.package_contexts && Object.keys(args.package_contexts).length > 0 && {
         package_contexts: { ...args.package_contexts },
