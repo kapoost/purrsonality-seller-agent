@@ -1,5 +1,4 @@
 import { createAdcpServerFromPlatform, serve, verifyApiKey } from '@adcp/sdk/server';
-import { verifyRequestSignature } from '@adcp/sdk/signing/server';
 import { startAdminServer } from './admin/server.ts';
 import { complyTest } from './comply.ts';
 import { legacyCreativeFormatConverter } from './creative-formats.ts';
@@ -9,13 +8,14 @@ import { log } from './observability/logger.ts';
 import { startHeartbeat } from './observability/heartbeat.ts';
 import { startMetricsFlusher } from './observability/metrics-store.ts';
 import { platform } from './platform.ts';
-import { jwksResolver, replayStore, requestSigningCapability, revocationStore } from './signing.ts';
 import { mockUpstream } from './upstream/mock.ts';
-// `./signing.ts` holds the RFC 9421 verifier substrate: the JWKS resolver
-// (carrying the conformance runner's registered keyids), the replay cache,
-// the revocation list, and the advertised policy. Consumed here by the
-// preTransport verifier, by well-known/proxy.ts (JWKS publication) and by
-// well-known/adcp-capabilities.ts (discovery mirror).
+// `./signing.ts` retains its exports (jwksResolver, replayStore,
+// revocationStore, requestSigningCapability) — they're consumed by
+// well-known/proxy.ts (JWKS publication) and well-known/adcp-capabilities.ts
+// (request_signing.supported discovery). The SDK preTransport
+// signedRequests verifier was removed when we dropped the
+// signed-requests specialism declaration; the keys + capability
+// signalling stay so opt-in signing buyers can still discover us.
 import { seedDemoCreative } from './seed/demo-creative.ts';
 import { idempotencyStore, mediaBuyStore, stateStore, taskRegistry, taskStore, wipePersistentTestState } from './stores/index.ts';
 import { buildAdcpCapabilities, buildOAuthProtectedResource } from './well-known/adcp-capabilities.ts';
@@ -124,9 +124,14 @@ serve(
           }
         }
       },
-      // RFC 9421 verification lives in `preTransport` on the serve() options
-      // below, not in a `signedRequests:` block here — see the note there for
-      // why the guard makes that config unreachable on the platform path.
+      // RFC 9421 verifier intentionally not wired here. SDK guard rejects
+      // signedRequests config when 'signed-requests' is absent from
+      // platform.capabilities.specialisms (see create-adcp-server.js:1454).
+      // We dropped the specialism declaration to avoid the AAO comply
+      // signed-requests negative vector 001 with required_for: [] — see
+      // platform.ts for the full decision record. Buyer-side signing on
+      // opt-in remains possible via /.well-known/jwks.json; we just don't
+      // *verify* incoming signatures at the SDK level anymore.
       complyTest,
       // Projects stored legacy creative refs to canonical declarations on the
       // 3.1 wire. Without it an unmappable ref fails the entire list_creatives /
@@ -162,87 +167,6 @@ serve(
           resource: agentUrl,
         }),
       });
-    },
-    // RFC 9421 verification. `preTransport` runs after authentication and
-    // before MCP dispatch, with the body already buffered into `req.rawBody`
-    // so we can hash it without racing the transport's own read.
-    //
-    // Wired by hand rather than through `signedRequests:` because that config
-    // is guarded on `capConfig.request_signing.supported === true`
-    // (create-adcp-server.js:1403), and the platform path only populates that
-    // top-level field from the deprecated "signed-requests" specialism — our
-    // policy goes through `capabilities.overrides`, which the guard doesn't
-    // read. Same SDK verifier either way.
-    //
-    // `required_for: []` (from requestSigningCapability) is load-bearing: an
-    // unsigned request resolves to `{status: 'unsigned'}` and falls through
-    // untouched, so the comply runner and our e2e specs keep working. Only a
-    // request that actually carries a Signature header can be rejected here.
-    // Note the SDK's own default for `required_for` is EVERY mutating task —
-    // inheriting it would have 401'd the whole media-buy track.
-    async preTransport(req, res) {
-      const rawBody = req.rawBody ?? '';
-      // The operation name decides `required_for` enforcement. MCP puts it in
-      // params.name; a malformed or non-JSON body just leaves it undefined,
-      // which the verifier reads as "not in any required_for list".
-      let operation: string | undefined;
-      try {
-        const msg = JSON.parse(rawBody) as { method?: string; params?: { name?: string } };
-        if (msg?.method === 'tools/call' && typeof msg.params?.name === 'string') {
-          operation = msg.params.name;
-        }
-      } catch {
-        // Not JSON — leave operation undefined.
-      }
-      // Build the absolute URL from PUBLIC_BASE_URL, NOT from the Host header:
-      // the well-known proxy forwards to 127.0.0.1 and deletes `host`, so the
-      // SDK server sees the loopback authority. @target-uri and @authority are
-      // covered components, so signing against the public origin and verifying
-      // against the internal one would fail every legitimate signature.
-      // x-forwarded-host is set by our own proxy from the client's Host and
-      // is overwritten there, so a caller cannot pick their own authority.
-      // PUBLIC_BASE_URL is the .fly.dev name and only a last resort — signing
-      // against the custom domain and verifying against it rejected every
-      // legitimate signature with request_signature_invalid.
-      const fwdHost = req.headers['x-forwarded-host'];
-      const host = Array.isArray(fwdHost) ? fwdHost[0] : fwdHost;
-      const fwdProto = req.headers['x-forwarded-proto'];
-      const proto = (Array.isArray(fwdProto) ? fwdProto[0] : fwdProto) ?? 'https';
-      const origin = host ? `${proto}://${host}` : env.PUBLIC_BASE_URL;
-      const targetUrl = `${origin}${req.url ?? '/mcp'}`;
-      try {
-        await verifyRequestSignature(
-          {
-            method: req.method ?? 'POST',
-            url: targetUrl,
-            headers: req.headers,
-            body: rawBody,
-          },
-          {
-            capability: requestSigningCapability,
-            jwks: jwksResolver,
-            replayStore,
-            revocationStore,
-            ...(operation !== undefined && { operation }),
-          },
-        );
-        return false;
-      } catch (err) {
-        const code = (err as { code?: string }).code;
-        // Anything without a stable AdCP error code is a bug on our side, not
-        // a bad signature — let it surface as a 500 rather than masquerading
-        // as a verification failure.
-        if (!code) throw err;
-        log.warn('request_signature_rejected', { code, ...(operation && { operation }) });
-        // The conformance grader reads the code from this header and matches
-        // it byte-for-byte.
-        res.writeHead(401, {
-          'WWW-Authenticate': `Signature error="${code}"`,
-          'Content-Type': 'application/json',
-        });
-        res.end(JSON.stringify({ error: code }));
-        return true;
-      }
     },
     authenticate: verifyApiKey({
       keys: {

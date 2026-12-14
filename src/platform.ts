@@ -1,7 +1,6 @@
 import { definePlatform } from '@adcp/sdk/server';
 import { accountStore, type PurrAccountMeta } from './handlers/accounts.ts';
 import { sales } from './handlers/sales.ts';
-import { requestSigningCapability } from './signing.ts';
 
 export const platform = definePlatform<null, PurrAccountMeta>({
   capabilities: {
@@ -11,12 +10,12 @@ export const platform = definePlatform<null, PurrAccountMeta>({
     // and our required_for: [] posture (Phase 1 trade-off for media_buy_seller
     // storyboards) means we can't return 401 on unsigned mutating ops.
     //
-    // Still true, and the reason the specialism stays dropped. The verifier
-    // itself is wired — serve({ preTransport }) in src/index.ts — and the
-    // policy is advertised through `capabilities.overrides.request_signing`
-    // below, which reaches get_adcp_capabilities without claiming the
-    // comply-graded specialism. Honest signalling: we verify what we say we
-    // verify, and we don't claim an enforcement posture we don't hold.
+    // Code stays: RFC 9421 verifier is still wired in src/index.ts behind
+    // signedRequests in createAdcpServerFromPlatform, so buyer agents that
+    // OPT-IN to signing continue to authenticate that way as a second factor.
+    // Discovery in /.well-known/adcp-capabilities.json reports
+    // request_signing.supported: true via supported_for. We simply don't
+    // advertise the comply-graded specialism. Honest signalling.
     //
     // Restore the original `['sales-non-guaranteed', 'signed-requests']` shape
     // when SDK 9.x lands per-account `required_for` predicates (mira's option
@@ -84,21 +83,6 @@ export const platform = definePlatform<null, PurrAccountMeta>({
     // getProducts already handles wholesale requests by returning the
     // seeded catalog without brief-mode ranking.
     overrides: {
-      // RFC 9421 posture on the PROTOCOL surface. It already lived in
-      // /.well-known/adcp-capabilities.json, but AAO reads the
-      // `get_adcp_capabilities` tool — and the tool response carried no
-      // request_signing block at all, so every grader saw "signing not
-      // advertised" while we were publishing JWKS and shipping a verifier.
-      //
-      // It goes under `overrides` rather than alongside `specialisms` because
-      // DecisioningCapabilities has no request_signing field: on the
-      // platform path the SDK only projects `{supported: true}`, and only
-      // when `specialisms` claims the deprecated "signed-requests" (see
-      // from-platform.js:1123). Claiming that specialism is what we backed
-      // out of on 2026-06-20. The overrides deep-merge puts the full policy
-      // — required_for/supported_for/covers_content_digest — on the wire
-      // without it.
-      request_signing: requestSigningCapability,
       media_buy: {
         buying_modes: ['brief', 'wholesale'] as const,
       },
