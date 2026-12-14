@@ -208,8 +208,23 @@ const handlers = defineSalesPlatform<PurrAccountMeta>({
     // signal_targeting_options (the pricing_currency_filter fixture
     // marker; other seeded products don't expose this surface).
     const isSandbox = (ctx.account as { mode?: string } | undefined)?.mode === 'sandbox';
+    // Narrow ONLY for the wholesale catalog read this isolation was written
+    // for. Keying it on "any request carrying pricing_currencies" also caught
+    // product_filter_behavior, whose brief curation sends pricing_currencies
+    // alongside channels + delivery_type: its fixtures carry no
+    // signal_targeting_options, so the filter below emptied the catalog and the
+    // curated result came back with zero products. pricing_currency_filter is
+    // buying_mode: wholesale and sends pricing_currencies as its only filter.
+    const narrowsOnOtherFacets = Boolean(
+      (r.filters?.channels && r.filters.channels.length > 0)
+      || r.filters?.delivery_type
+      || (r.filters?.required_metrics && r.filters.required_metrics.length > 0)
+      || (r.filters?.required_vendor_metrics && r.filters.required_vendor_metrics.length > 0),
+    );
     const seededOnly = isSandbox
       && mockUpstream.hasSeededProducts()
+      && r.buying_mode === 'wholesale'
+      && !narrowsOnOtherFacets
       && Array.isArray(r.filters?.pricing_currencies)
       && r.filters.pricing_currencies.length > 0;
     // Seeded products are hoisted to `products[0]` ONLY when the brief
@@ -1718,7 +1733,10 @@ const handlers = defineSalesPlatform<PurrAccountMeta>({
     if (!account) {
       return { media_buys: [], pagination: { has_more: false } } as unknown as GetMediaBuysResponse;
     }
-    const r = (req ?? {}) as { media_buy_ids?: string[] };
+    const r = (req ?? {}) as {
+      media_buy_ids?: string[];
+      pagination?: { max_results?: number; cursor?: string };
+    };
     const wantedIds = r.media_buy_ids && r.media_buy_ids.length > 0 ? new Set(r.media_buy_ids) : null;
     const allOrders = [...mockUpstream.listOrders(account.ctx_metadata.network_code)];
     const responseIsSandbox = (account as { mode?: string }).mode === 'sandbox';
@@ -1735,11 +1753,31 @@ const handlers = defineSalesPlatform<PurrAccountMeta>({
         }
       }
     }
-    const orders = allOrders
+    const matched = allOrders
       .filter((o) => (wantedIds ? wantedIds.has(o.order_id) : true))
       .sort((a, b) => (b.created_at > a.created_at ? 1 : b.created_at < a.created_at ? -1 : 0));
+    // Page BEFORE projecting. This handler was the only list surface without
+    // pagination (list_creatives and list_creative_formats have carried the
+    // same offset-cursor shape for a while), so an unfiltered read projected
+    // every order in the store — and each projection calls
+    // computeImpairmentsForOrder, which walks the creatives. As orders piled up
+    // the synchronous work blocked the event loop past Bun.serve's 10s
+    // idleTimeout, so the connection was closed before any byte was written:
+    // the caller saw an empty response with no content-type after ~11s, and Fly
+    // logged "connection closed before message completed" — while the handler
+    // itself logged ok in tens of ms. The ID-lookup path stayed fast because it
+    // filters to a handful of orders first.
+    const pageSize = Math.max(1, Math.min(100, r.pagination?.max_results ?? 100));
+    const offset = Number.parseInt(r.pagination?.cursor ?? '0', 10) || 0;
+    const orders = matched.slice(offset, offset + pageSize);
+    // Terminal on an ID lookup: the requested ids are all in this page.
+    const hasMore = !wantedIds && offset + pageSize < matched.length;
     const response = {
-      pagination: { has_more: false, total_count: orders.length },
+      pagination: {
+        has_more: hasMore,
+        ...(hasMore && { cursor: String(offset + pageSize) }),
+        total_count: matched.length,
+      },
       // Top-level sandbox flag — AAO comply best_practice advisory asks for
       // confirmation that the seller honoured sandbox routing. Per-row sandbox
       // already lands below; this echo at the response root is what the
