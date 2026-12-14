@@ -773,6 +773,28 @@ img{display:block;border:1px solid #ddd;background:#fff;}</style>
       // but we let the SDK's own host-resolution treat the call as localhost
       // and rely on PUBLIC_BASE_URL for any external advertisement).
       const fwdHeaders = new Headers(req.headers);
+      // Carry the authority the CLIENT used through to the SDK server. An
+      // RFC 9421 signature covers @target-uri and @authority, so the verifier
+      // has to canonicalize against the host the signer saw — not
+      // PUBLIC_BASE_URL (which is the .fly.dev name) and not the 127.0.0.1
+      // target we forward to. Overwrite rather than append: a client-supplied
+      // x-forwarded-host must never reach the verifier, or a caller could
+      // choose the authority their signature is checked against.
+      const clientHost = req.headers.get('host');
+      if (clientHost) {
+        fwdHeaders.set('x-forwarded-host', clientHost);
+      } else {
+        fwdHeaders.delete('x-forwarded-host');
+      }
+      // Keep Fly's x-forwarded-proto. Deriving it from Bun's own URL says
+      // `http`, because Fly terminates TLS and talks plain HTTP to the
+      // instance — and signing `https://…` while verifying `http://…` fails
+      // every signature with request_signature_invalid, since @target-uri is
+      // a covered component. Default to https when the header is absent;
+      // plain-http callers only exist in local dev.
+      if (!fwdHeaders.get('x-forwarded-proto')) {
+        fwdHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
+      }
       fwdHeaders.delete('host');
       fwdHeaders.delete('connection');
       fwdHeaders.delete('content-length');
